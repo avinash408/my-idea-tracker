@@ -354,7 +354,7 @@ with tab_bo:
                 "Turnover (₹ Cr)": "₹{:.2f} Cr",
                 "Flow Score": "{:.1f}",
             }),
-            use_container_width=True
+            width="stretch"
         )
     else:
         st.info("No stocks matched the strict Day-1 breakout criteria today. Try lowering Min Turnover or Min Volume Expansion.")
@@ -402,7 +402,7 @@ with tab_bo:
                     "Avg 1D Return": "{:+.2f}%",
                     "Industry Turnover (₹ Cr)": "₹{:.1f} Cr",
                 }),
-                use_container_width=True
+                width="stretch"
             )
         else:
             st.info("No broad multi-stock industry thrust detected today.")
@@ -622,7 +622,7 @@ with tab_vp:
                     "Est. Sell Vol": "{:,.0f}",
                     "Zone Net Delta": "{:+,.0f}",
                 }),
-                use_container_width=True
+                width="stretch"
             )
 
     # --- MODE B: BATCH SCAN TOP 15 CANDIDATES ---
@@ -661,7 +661,7 @@ with tab_vp:
                         "Delta %": "{:+.1f}%",
                         "Delta Z-Score": "{:+.2f}σ",
                     }),
-                    use_container_width=True
+                    width="stretch"
                 )
             else:
                 st.warning("No intraday results returned from Yahoo Finance right now.")
@@ -737,7 +737,7 @@ with tab_vp:
                             "Fwd +10D %": "{:+.2f}%",
                             "Strategy Ret %": "{:+.2f}%",
                         }, na_rep="Open"),
-                        use_container_width=True
+                        width="stretch"
                     )
 
 
@@ -811,7 +811,7 @@ with tab_surge:
                     "2M Volume Surge Ratio": "{:.2f}x",
                     "Total Stocks": "{:.0f}"
                 }),
-                use_container_width=True
+                width="stretch"
             )
 
             st.markdown("#### 🎯 Leading Stocks in Surging Positive Sectors")
@@ -838,7 +838,7 @@ with tab_surge:
                         "Turnover (₹ Cr)": "₹{:.2f} Cr",
                         "Daily RVOL": "{:.2f}x"
                     }),
-                    use_container_width=True
+                    width="stretch"
                 )
         else:
             st.info(f"No sectors met both criteria: Positive {lookback_days}-day return (> 0%) and 2-Month volume surge ≥ {min_surge_mult}x.")
@@ -981,7 +981,7 @@ with tab_backtest:
                         "+20D Ret": "{:+.2f}%",
                         "Max 20D Peak": "{:+.2f}%",
                     }, na_rep="Open"),
-                    use_container_width=True
+                    width="stretch"
                 )
 
     # ================= STRATEGY B: SECTOR MOMENTUM (3-4D) =================
@@ -1094,7 +1094,7 @@ with tab_backtest:
                         "Next +10D Ret": "{:+.2f}%",
                         "Next +20D Ret": "{:+.2f}%"
                     }, na_rep="Ongoing"),
-                    use_container_width=True
+                    width="stretch"
                 )
 
 # ----------------- TAB 4: RETURNS -----------------
@@ -1128,7 +1128,7 @@ with tab_returns:
         if timeframe in avail_cols:
             fmt_dict[timeframe] = "{:+.2f}%"
 
-        st.dataframe(top_3[avail_cols].style.format(fmt_dict), use_container_width=True)
+        st.dataframe(top_3[avail_cols].style.format(fmt_dict), width="stretch")
 
 # ----------------- TAB 5: VOLUME SPIKES -----------------
 with tab_vol:
@@ -1162,7 +1162,7 @@ with tab_vol:
                 "RVOL Multiple": "{:.2f}x",
                 "Turnover (₹ Cr)": "₹{:.2f} Cr"
             }),
-            use_container_width=True
+            width="stretch"
         )
     else:
         st.info(f"No stocks found with RVOL ≥ {min_rvol}x and Turnover ≥ ₹{min_turnover} Cr today.")
@@ -1216,6 +1216,6 @@ with tab_shp:
             }
             active_shp_fmt = {k: v for k, v in shp_fmt.items() if k in avail_shp_cols}
 
-            st.dataframe(top_stake[avail_shp_cols].style.format(active_shp_fmt), use_container_width=True)
+            st.dataframe(top_stake[avail_shp_cols].style.format(active_shp_fmt), width="stretch")
         else:
             st.warning("Stake change delta columns (FIIs_delta, DIIs_delta, Promoters_delta) not found in shareholding dataset.")
