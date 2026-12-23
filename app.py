@@ -774,7 +774,7 @@ with tab_surge:
         )
     with col_s3:
         group_level = st.radio(
-            "Classification Level", ["custom_sector", "custom_industry"], horizontal=True, observed= True,
+            "Classification Level", ["custom_sector", "custom_industry"], horizontal=True,
             format_func=lambda x: "Coarse (Sector)" if x == "custom_sector" else "Granular (Industry)"
         )
 
