@@ -4,6 +4,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import yfinance as yf
+import gc
 
 st.set_page_config(page_title="NSE Sector & Breakout Tracker", layout="wide")
 
@@ -22,7 +23,7 @@ def load_data(stock_mtime: float, shp_mtime: float):
     shp_df = pd.read_parquet(SHP_PARQUET) if SHP_PARQUET.exists() else pd.DataFrame()
     return day_df, shp_df
 
-@st.cache_data(ttl=1800)
+@st.cache_data(ttl=1800, max_entries=5, show_spinner=False)
 def fetch_intraday_vp_data(symbol: str, period: str = "60d", interval: str = "5m") -> pd.DataFrame:
     ticker = f"{symbol.strip().upper()}.NS"
     df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False)
@@ -55,7 +56,7 @@ def backtest_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float, ho
             return pd.DataFrame()
 
         daily = (
-            intra.groupby("trade_day", as_index=False)
+            intra.groupby("trade_day", as_index=False, observed=True)
             .agg(
                 open=("Open", "first"),
                 high=("High", "max"),
@@ -188,7 +189,7 @@ try:
     # 3. Convert category columns to string to prevent Cartesian groupby expansion bugs
     for cat_col in ["custom_sector", "custom_industry", "custom_subindustry"]:
         if cat_col in day_df.columns:
-            day_df[cat_col] = day_df[cat_col].astype(str)
+            day_df[cat_col] = day_df[cat_col].astype("category")
 
     # 4. Standardize dates & upcast numeric columns to float64 for safe math
     day_df["trade_date"] = pd.to_datetime(day_df["trade_date"], errors="coerce")
@@ -197,7 +198,7 @@ try:
 
     for col in ["open", "high", "low", "close", "prev_close", "volume", "turnover", "turnover_cr"]:
         if col in day_df.columns:
-            day_df[col] = pd.to_numeric(day_df[col], errors="coerce").astype("float64")
+            day_df[col] = pd.to_numeric(day_df[col], errors="coerce").astype("float32")
 
     # 5. Turnover in ₹ Crores
     if "turnover_cr" not in day_df.columns:
@@ -210,7 +211,7 @@ try:
 
     # 6. Sort & Compute Multi-Horizon Returns + Breakout Technicals
     day_df = day_df.sort_values(["isin", "trade_date"]).reset_index(drop=True)
-    grp = day_df.groupby("isin", sort=False)
+    grp = day_df.groupby("isin", sort=False, observed=True)
 
     if "return_1d" not in day_df.columns:
         day_df["return_1d"] = grp["close"].pct_change(1) * 100
@@ -478,7 +479,7 @@ with tab_vp:
 
         # Daily Delta Aggregation across all fetched sessions for Z-score baseline
         daily_delta = (
-            intra.groupby("trade_day", as_index=False)
+            intra.groupby("trade_day", as_index=False, observed=True)
             .agg(
                 open=("Open", "first"),
                 high=("High", "max"),
@@ -508,7 +509,7 @@ with tab_vp:
         vp_slice["price_bin"] = pd.cut(vp_slice["Close"], bins=bin_edges, include_lowest=True)
 
         profile = (
-            vp_slice.groupby("price_bin", observed=False)
+            vp_slice.groupby("price_bin", observed=True)
             .agg(
                 total_vol=("Volume", "sum"),
                 buy_vol=("buy_vol", "sum"),
@@ -688,7 +689,7 @@ with tab_vp:
 
         bc1, bc2, bc3 = st.columns(3)
         with bc1:
-            bt_scope = st.radio("Backtest Universe", ["Active Symbol Only", "Top 10 Liquid Stocks"], horizontal=True, key="vp_bt_scope")
+            bt_scope = st.radio("Backtest Universe", ["Active Symbol Only", "Top 5 Liquid Stocks"], horizontal=True, key="vp_bt_scope")
         with bc2:
             bt_hold = st.selectbox("Holding Period", [1, 3, 5, 10], index=2, format_func=lambda x: f"+{x} Trading Days", key="vp_bt_hold")
         with bc3:
@@ -702,6 +703,7 @@ with tab_vp:
                 df_t = backtest_symbol_vp(sym, vp_lookback_days, vp_bins, z_threshold, hold_days=bt_hold)
                 if not df_t.empty:
                     all_trades.append(df_t)
+                gc.collect()
                 prog.progress((idx + 1) / len(targets))
 
             if not all_trades:
@@ -731,7 +733,7 @@ with tab_vp:
                     m3.metric(f"Avg Strategy Return", f"{avg_ret:+.2f}%")
                     m4.metric("Profit Factor", f"{pf:.2f}" if np.isfinite(pf) else "∞")
 
-                    curve = matured.groupby("Date", as_index=False)["Strategy Ret %"].mean().sort_values("Date")
+                    curve = matured.groupby("Date", as_index=False, observed=True)["Strategy Ret %"].mean().sort_values("Date")
                     curve["Cumulative %"] = ((1.0 + curve["Strategy Ret %"] / 100.0).cumprod() - 1.0) * 100.0
                     st.markdown(f"#### 📈 Cumulative Directional Return (+{bt_hold}D Cohorts)")
                     st.line_chart(curve.set_index("Date")["Cumulative %"])
@@ -772,7 +774,7 @@ with tab_surge:
         )
     with col_s3:
         group_level = st.radio(
-            "Classification Level", ["custom_sector", "custom_industry"], horizontal=True,
+            "Classification Level", ["custom_sector", "custom_industry"], horizontal=True, observed= True,
             format_func=lambda x: "Coarse (Sector)" if x == "custom_sector" else "Granular (Industry)"
         )
 
@@ -901,7 +903,7 @@ with tab_backtest:
             st.error("'From Date' must be earlier than 'Till Date'.")
         else:
             bt_df = target_df.sort_values(["isin", "trade_date"]).copy()
-            grp_bt = bt_df.groupby("isin", sort=False)
+            grp_bt = bt_df.groupby("isin", sort=False, observed=True)
 
             safe_close = bt_df["close"].replace(0, np.nan)
             bt_df["fwd_5d"] = (grp_bt["close"].shift(-5) / safe_close - 1.0) * 100.0
@@ -954,7 +956,7 @@ with tab_backtest:
 
                 if matured_count > 0:
                     daily_curve = (
-                        matured.groupby("trade_date", as_index=False)[target_ret_col]
+                        matured.groupby("trade_date", as_index=False, observed=True)[target_ret_col]
                         .mean()
                         .sort_values("trade_date")
                     )
