@@ -45,110 +45,123 @@ def fetch_intraday_vp_data(symbol: str, period: str = "60d", interval: str = "5m
     return df
 
 def backtest_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float, hold_days: int = 5):
-    intra = fetch_intraday_vp_data(sym, period="60d", interval="5m")
-    if intra.empty:
-        return pd.DataFrame()
+    try:
+        intra = fetch_intraday_vp_data(sym, period="60d", interval="5m")
+        if intra.empty:
+            return pd.DataFrame()
 
-    unique_days = sorted(intra["trade_day"].unique())
-    if len(unique_days) < lookback + hold_days + 3:
-        return pd.DataFrame()
+        unique_days = sorted(intra["trade_day"].unique())
+        if len(unique_days) < lookback + hold_days + 3:
+            return pd.DataFrame()
 
-    daily = (
-        intra.groupby("trade_day", as_index=False)
-        .agg(
-            open=("Open", "first"),
-            high=("High", "max"),
-            low=("Low", "min"),
-            close=("Close", "last"),
-            total_vol=("Volume", "sum"),
-            buy_vol=("buy_vol", "sum"),
-            sell_vol=("sell_vol", "sum"),
-            net_delta=("bar_delta", "sum"),
+        daily = (
+            intra.groupby("trade_day", as_index=False)
+            .agg(
+                open=("Open", "first"),
+                high=("High", "max"),
+                low=("Low", "min"),
+                close=("Close", "last"),
+                total_vol=("Volume", "sum"),
+                buy_vol=("buy_vol", "sum"),
+                sell_vol=("sell_vol", "sum"),
+                net_delta=("bar_delta", "sum"),
+            )
+            .sort_values("trade_day")
+            .reset_index(drop=True)
         )
-        .sort_values("trade_day")
-        .reset_index(drop=True)
-    )
-    daily["delta_pct"] = (daily["net_delta"] / daily["total_vol"].replace(0, np.nan)) * 100.0
-    daily["delta_mean"] = daily["net_delta"].shift(1).rolling(10, min_periods=3).mean()
-    daily["delta_std"] = daily["net_delta"].shift(1).rolling(10, min_periods=3).std().replace(0, np.nan)
-    daily["delta_z"] = ((daily["net_delta"] - daily["delta_mean"]) / daily["delta_std"]).fillna(0.0)
+        daily["delta_pct"] = (daily["net_delta"] / daily["total_vol"].replace(0, np.nan)) * 100.0
+        daily["delta_mean"] = daily["net_delta"].shift(1).rolling(10, min_periods=3).mean()
+        daily["delta_std"] = daily["net_delta"].shift(1).rolling(10, min_periods=3).std().replace(0, np.nan)
+        daily["delta_z"] = ((daily["net_delta"] - daily["delta_mean"]) / daily["delta_std"]).fillna(0.0)
 
-    # Pre-compute forward returns for each holding horizon
-    for h in [1, 3, 5, 10]:
-        daily[f"fwd_{h}d"] = (daily["close"].shift(-h) / daily["close"] - 1.0) * 100.0
+        for h in [1, 3, 5, 10]:
+            daily[f"fwd_{h}d"] = (daily["close"].shift(-h) / daily["close"].replace(0, np.nan) - 1.0) * 100.0
 
-    trades = []
-    # Walk forward day-by-day strictly using historical data up to day i
-    for i in range(lookback, len(daily)):
-        day_row = daily.iloc[i]
-        window_days = unique_days[i - lookback : i]  # strictly prior sessions for profile
-        vp_slice = intra[intra["trade_day"].isin(window_days)]
-        if vp_slice.empty:
-            continue
+        trades = []
+        for i in range(lookback, len(daily)):
+            day_row = daily.iloc[i]
+            window_days = unique_days[i - lookback : i]
+            vp_slice = intra[intra["trade_day"].isin(window_days)].copy()
+            if vp_slice.empty:
+                continue
 
-        p_min, p_max = vp_slice["Low"].min(), vp_slice["High"].max()
-        if p_max <= p_min:
-            continue
+            p_min, p_max = float(vp_slice["Low"].min()), float(vp_slice["High"].max())
+            if not np.isfinite(p_min) or not np.isfinite(p_max) or p_max <= p_min:
+                continue
 
-        bin_edges = np.linspace(p_min, p_max, n_bins + 1)
-        bins = pd.cut(vp_slice["Close"], bins=bin_edges, include_lowest=True)
-        prof = vp_slice.groupby(bins, observed=False)["Volume"].sum().reset_index()
-        prof["price_mid"] = prof["Close"].apply(lambda iv: round((iv.left + iv.right) / 2.0, 2))
+            bin_edges = np.linspace(p_min, p_max, n_bins + 1)
+            vp_slice["price_bin"] = pd.cut(vp_slice["Close"], bins=bin_edges, include_lowest=True)
+            prof = (
+                vp_slice.groupby("price_bin", observed=True)["Volume"]
+                .sum()
+                .reset_index()
+            )
+            if prof.empty:
+                continue
 
-        poc_idx = prof["Volume"].idxmax()
-        poc = float(prof.loc[poc_idx, "price_mid"])
+            prof["price_mid"] = prof["price_bin"].apply(
+                lambda iv: round((float(iv.left) + float(iv.right)) / 2.0, 2) if pd.notna(iv) else np.nan
+            )
+            prof = prof.dropna(subset=["price_mid"])
+            if prof.empty or prof["Volume"].sum() <= 0:
+                continue
 
-        total_v = prof["Volume"].sum()
-        cum_v = 0.0
-        va_prices = []
-        for _, r in prof.sort_values("Volume", ascending=False).iterrows():
-            cum_v += r["Volume"]
-            va_prices.append(r["price_mid"])
-            if cum_v >= total_v * 0.70:
-                break
-        vah = max(va_prices) if va_prices else poc
-        val = min(va_prices) if va_prices else poc
+            poc_idx = prof["Volume"].idxmax()
+            poc = float(prof.loc[poc_idx, "price_mid"])
 
-        ltp = float(day_row["close"])
-        d_high, d_low = float(day_row["high"]), float(day_row["low"])
-        close_pos = ((ltp - d_low) / (d_high - d_low)) if d_high > d_low else 0.5
-        z = float(day_row["delta_z"])
+            total_v = float(prof["Volume"].sum())
+            cum_v = 0.0
+            va_prices = []
+            for _, r in prof.sort_values("Volume", ascending=False).iterrows():
+                cum_v += float(r["Volume"])
+                va_prices.append(float(r["price_mid"]))
+                if cum_v >= total_v * 0.70:
+                    break
+            vah = max(va_prices) if va_prices else poc
+            val = min(va_prices) if va_prices else poc
 
-        direction = 0
-        signal = ""
-        if z >= z_thresh and ltp > vah and close_pos >= 0.65:
-            signal, direction = "STRONG BUY (VAH Breakout)", 1
-        elif z >= z_thresh and val <= ltp <= vah and close_pos >= 0.60:
-            signal, direction = "BUY (Value Area Bounce)", 1
-        elif z >= z_thresh and close_pos < 0.40:
-            signal, direction = "SELL (Buy Exhaustion)", -1
-        elif z <= -z_thresh and ltp < val:
-            signal, direction = "STRONG SELL (VAL Breakdown)", -1
-        elif z <= -z_thresh and close_pos >= 0.65:
-            signal, direction = "BUY (Seller Exhaustion)", 1
+            ltp = float(day_row["close"])
+            d_high, d_low = float(day_row["high"]), float(day_row["low"])
+            close_pos = ((ltp - d_low) / (d_high - d_low)) if d_high > d_low else 0.5
+            z = float(day_row["delta_z"])
 
-        if direction != 0:
-            raw_ret = day_row[f"fwd_{hold_days}d"]
-            strat_ret = (raw_ret * direction) if pd.notna(raw_ret) else np.nan
-            trades.append({
-                "Date": day_row["trade_day"],
-                "Symbol": sym,
-                "Signal": signal,
-                "Side": "LONG" if direction == 1 else "SHORT",
-                "Entry": ltp,
-                "VAL": val,
-                "POC": poc,
-                "VAH": vah,
-                "Delta Z": z,
-                "Fwd +1D %": day_row["fwd_1d"],
-                "Fwd +3D %": day_row["fwd_3d"],
-                "Fwd +5D %": day_row["fwd_5d"],
-                "Fwd +10D %": day_row["fwd_10d"],
-                "Strategy Ret %": strat_ret,
-            })
+            direction = 0
+            signal = ""
+            if z >= z_thresh and ltp > vah and close_pos >= 0.65:
+                signal, direction = "STRONG BUY (VAH Breakout)", 1
+            elif z >= z_thresh and val <= ltp <= vah and close_pos >= 0.60:
+                signal, direction = "BUY (Value Area Bounce)", 1
+            elif z >= z_thresh and close_pos < 0.40:
+                signal, direction = "SELL (Buy Exhaustion)", -1
+            elif z <= -z_thresh and ltp < val:
+                signal, direction = "STRONG SELL (VAL Breakdown)", -1
+            elif z <= -z_thresh and close_pos >= 0.65:
+                signal, direction = "BUY (Seller Exhaustion)", 1
 
-    return pd.DataFrame(trades)
+            if direction != 0:
+                raw_ret = day_row[f"fwd_{hold_days}d"]
+                strat_ret = (float(raw_ret) * direction) if pd.notna(raw_ret) else np.nan
+                trades.append({
+                    "Date": day_row["trade_day"],
+                    "Symbol": sym,
+                    "Signal": signal,
+                    "Side": "LONG" if direction == 1 else "SHORT",
+                    "Entry": ltp,
+                    "VAL": val,
+                    "POC": poc,
+                    "VAH": vah,
+                    "Delta Z": z,
+                    "Fwd +1D %": day_row["fwd_1d"],
+                    "Fwd +3D %": day_row["fwd_3d"],
+                    "Fwd +5D %": day_row["fwd_5d"],
+                    "Fwd +10D %": day_row["fwd_10d"],
+                    "Strategy Ret %": strat_ret,
+                })
 
+        return pd.DataFrame(trades)
+    except Exception as e:
+        st.warning(f"Skipped {sym}: {e}")
+        return pd.DataFrame()
 
 try:
     day_df, shp_df = load_data(get_file_mtime(STOCK_PARQUET), get_file_mtime(SHP_PARQUET))
