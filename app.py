@@ -23,10 +23,10 @@ def load_data(stock_mtime: float, shp_mtime: float):
     shp_df = pd.read_parquet(SHP_PARQUET) if SHP_PARQUET.exists() else pd.DataFrame()
     return day_df, shp_df
 
-@st.cache_data(ttl=1800, max_entries=5, show_spinner=False)
-def fetch_intraday_vp_data(symbol: str, period: str = "60d", interval: str = "5m") -> pd.DataFrame:
+@st.cache_data(ttl=1800, max_entries=1, show_spinner=False)
+def fetch_intraday_vp_data(symbol: str, period: str = "1mo", interval: str = "5m") -> pd.DataFrame:
     ticker = f"{symbol.strip().upper()}.NS"
-    df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False)
+    df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False, threads=False)
     if df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
@@ -38,7 +38,7 @@ def fetch_intraday_vp_data(symbol: str, period: str = "60d", interval: str = "5m
         df["timestamp"] = df["timestamp"].dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
     df["trade_day"] = df["timestamp"].dt.date
     for col in ["Open", "High", "Low", "Close", "Volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+        df[col] = pd.to_numeric(df[col], errors="coerce").astype("float32")
     df = df.dropna(subset=["Close", "Volume"])
     df["buy_vol"] = np.where(df["Close"] >= df["Open"], df["Volume"], 0.0)
     df["sell_vol"] = np.where(df["Close"] < df["Open"], df["Volume"], 0.0)
@@ -589,6 +589,7 @@ with tab_vp:
     if vp_mode == "Single Stock Volume Profile & Signal":
         with st.spinner(f"Fetching intraday 5m profile for {active_sym}.NS..."):
             res = analyze_symbol_vp(active_sym, vp_lookback_days, vp_bins, z_threshold)
+            gc.collect()
 
         if res is None:
             st.warning(f"Could not retrieve sufficient intraday data for `{active_sym}.NS`. Verify the NSE ticker symbol.")
@@ -605,8 +606,11 @@ with tab_vp:
             col_chart1, col_chart2 = st.columns(2)
             with col_chart1:
                 st.markdown(f"#### 📦 Volume Profile by Price Level (Last {vp_lookback_days} Days)")
-                prof_chart = res["profile"].set_index("price_mid")[["buy_vol", "sell_vol"]].rename(
-                    columns={"buy_vol": "Buy Volume", "sell_vol": "Sell Volume"}
+                prof_chart = (
+                    res["profile"]
+                    .groupby("price_mid", as_index=True)[["buy_vol", "sell_vol"]]
+                    .sum()
+                    .rename(columns={"buy_vol": "Buy Volume", "sell_vol": "Sell Volume"})
                 )
                 st.bar_chart(prof_chart)
 
