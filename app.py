@@ -614,19 +614,24 @@ with tab_vp:
         latest_delta_pct = float(latest_row["delta_pct"])
         latest_z = float(latest_row["delta_z"])
 
+        top_n = max(3, int(round(len(profile) * 0.20)))
+        top_n_vol = float(profile.sort_values("total_vol", ascending=False)["total_vol"].head(top_n).sum())
+        vol_concentration_pct = (top_n_vol / total_profile_vol * 100.0) if total_profile_vol > 0 else 0.0
+
+        # More realistic accumulation & base coiling thresholds for 5m yfinance data
         is_accumulating = (
             len(recent_5) >= 3
             and pos_delta_days_5d >= 3
-            and delta_pct_5d >= 5.0
-            and price_chg_5d >= -0.5
-            and ltp >= poc_price * 0.99
+            and delta_pct_5d >= 1.5          # lowered from 5.0%
+            and price_chg_5d >= -1.0         # allows mild pullback during accumulation
+            and ltp >= poc_price * 0.985
         )
         is_base_accum = (
-            len(window_daily) >= 10
-            and va_width_pct <= 12.0
-            and vol_concentration_pct >= 35.0
-            and win_delta_pct >= 2.0
-            and ltp >= poc_price * 0.99
+            len(window_daily) >= 5           # works even on 5/10/20 session windows
+            and va_width_pct <= 16.0         # widened from 12.0% for mid/small-caps
+            and vol_concentration_pct >= 30.0
+            and win_delta_pct >= 0.5         # lowered from 2.0%
+            and ltp >= poc_price * 0.985
         )
 
         if latest_z >= z_thresh and ltp > vah_price and close_pos >= 0.65:
