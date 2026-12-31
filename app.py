@@ -1,10 +1,10 @@
+import gc
 import os
 from pathlib import Path
-import streamlit as st
-import pandas as pd
 import numpy as np
+import pandas as pd
+import streamlit as st
 import yfinance as yf
-import gc
 
 st.set_page_config(page_title="NSE Sector & Breakout Tracker", layout="wide")
 
@@ -23,10 +23,18 @@ def load_data(stock_mtime: float, shp_mtime: float):
     shp_df = pd.read_parquet(SHP_PARQUET) if SHP_PARQUET.exists() else pd.DataFrame()
     return day_df, shp_df
 
+
 @st.cache_data(ttl=1800, max_entries=1, show_spinner=False)
 def fetch_intraday_vp_data(symbol: str, period: str = "1mo", interval: str = "5m") -> pd.DataFrame:
     ticker = f"{symbol.strip().upper()}.NS"
-    df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False, threads=False)
+    df = yf.download(
+        ticker,
+        period=period,
+        interval=interval,
+        progress=False,
+        auto_adjust=False,
+        threads=False,
+    )
     if df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
@@ -40,10 +48,11 @@ def fetch_intraday_vp_data(symbol: str, period: str = "1mo", interval: str = "5m
     for col in ["Open", "High", "Low", "Close", "Volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce").astype("float32")
     df = df.dropna(subset=["Close", "Volume"])
-    df["buy_vol"] = np.where(df["Close"] >= df["Open"], df["Volume"], 0.0)
-    df["sell_vol"] = np.where(df["Close"] < df["Open"], df["Volume"], 0.0)
+    df["buy_vol"] = np.where(df["Close"] >= df["Open"], df["Volume"], np.float32(0.0))
+    df["sell_vol"] = np.where(df["Close"] < df["Open"], df["Volume"], np.float32(0.0))
     df["bar_delta"] = df["buy_vol"] - df["sell_vol"]
     return df
+
 
 def backtest_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float, hold_days: int = 5):
     try:
@@ -92,11 +101,7 @@ def backtest_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float, ho
 
             bin_edges = np.linspace(p_min, p_max, n_bins + 1)
             vp_slice["price_bin"] = pd.cut(vp_slice["Close"], bins=bin_edges, include_lowest=True)
-            prof = (
-                vp_slice.groupby("price_bin", observed=True)["Volume"]
-                .sum()
-                .reset_index()
-            )
+            prof = vp_slice.groupby("price_bin", observed=True)["Volume"].sum().reset_index()
             if prof.empty:
                 continue
 
@@ -126,12 +131,53 @@ def backtest_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float, ho
             close_pos = ((ltp - d_low) / (d_high - d_low)) if d_high > d_low else 0.5
             z = float(day_row["delta_z"])
 
+            # Multi-day accumulation check (last 5 sessions up to i)
+            recent_5 = daily.iloc[max(0, i - 4) : i + 1]
+            cum_delta_5d = float(recent_5["net_delta"].sum())
+            cum_vol_5d = float(recent_5["total_vol"].sum())
+            delta_pct_5d = (cum_delta_5d / cum_vol_5d * 100.0) if cum_vol_5d > 0 else 0.0
+            pos_days_5d = int((recent_5["net_delta"] > 0).sum())
+            price_chg_5d = (
+                ((float(recent_5["close"].iloc[-1]) / float(recent_5["close"].iloc[0])) - 1.0) * 100.0
+                if len(recent_5) >= 2 and float(recent_5["close"].iloc[0]) > 0
+                else 0.0
+            )
+            is_accum = (
+                len(recent_5) >= 3
+                and pos_days_5d >= 3
+                and delta_pct_5d >= 5.0
+                and price_chg_5d >= -0.5
+                and ltp >= poc * 0.99
+            )
+
+            # Long-period base / range accumulation check
+            va_width_pct = ((vah - val) / poc * 100.0) if poc > 0 else 100.0
+            top_5_vol = float(prof.sort_values("Volume", ascending=False)["Volume"].head(5).sum())
+            vol_conc_pct = (top_5_vol / total_v * 100.0) if total_v > 0 else 0.0
+            win_daily = daily.iloc[i - lookback : i]
+            win_delta_sum = float(win_daily["net_delta"].sum())
+            win_vol_sum = float(win_daily["total_vol"].sum())
+            win_delta_pct = (win_delta_sum / win_vol_sum * 100.0) if win_vol_sum > 0 else 0.0
+            is_base_accum = (
+                len(win_daily) >= 10
+                and va_width_pct <= 12.0
+                and vol_conc_pct >= 35.0
+                and win_delta_pct >= 2.0
+                and ltp >= poc * 0.99
+            )
+
             direction = 0
             signal = ""
             if z >= z_thresh and ltp > vah and close_pos >= 0.65:
                 signal, direction = "STRONG BUY (VAH Breakout)", 1
             elif z >= z_thresh and val <= ltp <= vah and close_pos >= 0.60:
                 signal, direction = "BUY (Value Area Bounce)", 1
+            elif is_base_accum and ltp > vah:
+                signal, direction = "STRONG BUY (Base Breakout)", 1
+            elif is_base_accum:
+                signal, direction = "BUY (Base Coiling)", 1
+            elif is_accum:
+                signal, direction = "BUY (Multi-Day Accumulation)", 1
             elif z >= z_thresh and close_pos < 0.40:
                 signal, direction = "SELL (Buy Exhaustion)", -1
             elif z <= -z_thresh and ltp < val:
@@ -164,6 +210,7 @@ def backtest_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float, ho
         st.warning(f"Skipped {sym}: {e}")
         return pd.DataFrame()
 
+
 try:
     day_df, shp_df = load_data(get_file_mtime(STOCK_PARQUET), get_file_mtime(SHP_PARQUET))
 
@@ -186,12 +233,11 @@ try:
                 day_df["isin"] = day_df[alt]
                 break
 
-    # 3. Convert category columns to string to prevent Cartesian groupby expansion bugs
+    # 3. Keep lean dtypes (category + float32) to stay well under Streamlit Cloud RAM limits
     for cat_col in ["custom_sector", "custom_industry", "custom_subindustry"]:
         if cat_col in day_df.columns:
             day_df[cat_col] = day_df[cat_col].astype("category")
 
-    # 4. Standardize dates & upcast numeric columns to float64 for safe math
     day_df["trade_date"] = pd.to_datetime(day_df["trade_date"], errors="coerce")
     if not shp_df.empty and "quarter_dt" in shp_df.columns:
         shp_df["quarter_dt"] = pd.to_datetime(shp_df["quarter_dt"], errors="coerce")
@@ -200,16 +246,16 @@ try:
         if col in day_df.columns:
             day_df[col] = pd.to_numeric(day_df[col], errors="coerce").astype("float32")
 
-    # 5. Turnover in ₹ Crores
+    # 4. Turnover in ₹ Crores
     if "turnover_cr" not in day_df.columns:
         if "turnover" in day_df.columns:
-            day_df["turnover_cr"] = day_df["turnover"] / 1e7
+            day_df["turnover_cr"] = (day_df["turnover"] / np.float32(1e7)).astype("float32")
         elif "close" in day_df.columns and "volume" in day_df.columns:
-            day_df["turnover_cr"] = (day_df["close"] * day_df["volume"]) / 1e7
+            day_df["turnover_cr"] = ((day_df["close"] * day_df["volume"]) / np.float32(1e7)).astype("float32")
         else:
-            day_df["turnover_cr"] = 0.0
+            day_df["turnover_cr"] = np.float32(0.0)
 
-    # 6. Sort & Compute Multi-Horizon Returns + Breakout Technicals
+    # 5. Sort & Compute Multi-Horizon Returns + Breakout Technicals
     day_df = day_df.sort_values(["isin", "trade_date"]).reset_index(drop=True)
     grp = day_df.groupby("isin", sort=False, observed=True)
 
@@ -225,32 +271,31 @@ try:
         day_df["return_1m"] = grp["close"].pct_change(21) * 100
 
     for ret_col in ["return_1d", "return_3d", "return_4d", "return_1w", "return_1m"]:
-        day_df[ret_col] = day_df[ret_col].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        day_df[ret_col] = day_df[ret_col].replace([np.inf, -np.inf], np.nan).fillna(0.0).astype("float32")
 
-    # 7. Volume Baselines (20D & 42D / 2-Month) + 3-Day Sustained Accumulation
-    day_df["vol_sma_20"] = grp["volume"].transform(lambda s: s.shift(1).rolling(20, min_periods=3).mean())
-    day_df["vol_sma20"] = day_df["vol_sma_20"]
-    day_df["vol_sma_42"] = grp["volume"].transform(lambda s: s.shift(1).rolling(42, min_periods=5).mean())
-    day_df["vol_3d_avg"] = grp["volume"].transform(lambda s: s.rolling(3, min_periods=1).mean())
+    # 6. Volume Baselines (20D & 42D / 2-Month) + 3-Day Sustained Accumulation
+    day_df["vol_sma_20"] = grp["volume"].transform(lambda s: s.shift(1).rolling(20, min_periods=3).mean()).astype("float32")
+    day_df["vol_sma_42"] = grp["volume"].transform(lambda s: s.shift(1).rolling(42, min_periods=5).mean()).astype("float32")
+    day_df["vol_3d_avg"] = grp["volume"].transform(lambda s: s.rolling(3, min_periods=1).mean()).astype("float32")
 
-    day_df["rvol"] = (day_df["volume"] / day_df["vol_sma_20"].replace(0, np.nan)).fillna(1.0)
-    day_df["sustained_vol_ratio"] = (day_df["vol_3d_avg"] / day_df["vol_sma_42"].replace(0, np.nan)).fillna(1.0)
+    day_df["rvol"] = (day_df["volume"] / day_df["vol_sma_20"].replace(0, np.nan)).fillna(1.0).astype("float32")
+    day_df["sustained_vol_ratio"] = (day_df["vol_3d_avg"] / day_df["vol_sma_42"].replace(0, np.nan)).fillna(1.0).astype("float32")
 
-    # 8. Early Breakout Indicators (Prior 20D & 50D Resistance Highs + Close Range Strength)
+    # 7. Early Breakout Indicators (Prior 20D & 50D Resistance Highs + Close Range Strength)
     if "high" in day_df.columns and "low" in day_df.columns:
-        day_df["prior_high_20d"] = grp["high"].transform(lambda s: s.shift(1).rolling(20, min_periods=5).max())
-        day_df["prior_high_50d"] = grp["high"].transform(lambda s: s.shift(1).rolling(50, min_periods=10).max())
+        day_df["prior_high_20d"] = grp["high"].transform(lambda s: s.shift(1).rolling(20, min_periods=5).max()).astype("float32")
+        day_df["prior_high_50d"] = grp["high"].transform(lambda s: s.shift(1).rolling(50, min_periods=10).max()).astype("float32")
         day_df["is_20d_bo"] = day_df["close"] > day_df["prior_high_20d"]
         day_df["is_50d_bo"] = day_df["close"] > day_df["prior_high_50d"]
 
         candle_range = (day_df["high"] - day_df["low"]).replace(0, np.nan)
-        day_df["close_strength"] = ((day_df["close"] - day_df["low"]) / candle_range).fillna(0.5)
+        day_df["close_strength"] = ((day_df["close"] - day_df["low"]) / candle_range).fillna(0.5).astype("float32")
     else:
-        day_df["prior_high_20d"] = grp["close"].transform(lambda s: s.shift(1).rolling(20, min_periods=5).max())
-        day_df["prior_high_50d"] = grp["close"].transform(lambda s: s.shift(1).rolling(50, min_periods=10).max())
+        day_df["prior_high_20d"] = grp["close"].transform(lambda s: s.shift(1).rolling(20, min_periods=5).max()).astype("float32")
+        day_df["prior_high_50d"] = grp["close"].transform(lambda s: s.shift(1).rolling(50, min_periods=10).max()).astype("float32")
         day_df["is_20d_bo"] = day_df["close"] > day_df["prior_high_20d"]
         day_df["is_50d_bo"] = day_df["close"] > day_df["prior_high_50d"]
-        day_df["close_strength"] = 1.0
+        day_df["close_strength"] = np.float32(1.0)
 
 except Exception as e:
     st.error(f"Error loading or initializing Parquet files: {e}")
@@ -259,11 +304,11 @@ except Exception as e:
 st.title("📊 NSE Sector & Day-1 Breakout Scanner")
 
 # Sidebar Filters
-sectors = sorted([s for s in day_df["custom_sector"].dropna().unique() if s not in ("", "nan", "None")]) if "custom_sector" in day_df.columns else []
+sectors = sorted([str(s) for s in day_df["custom_sector"].dropna().unique() if str(s) not in ("", "nan", "None")]) if "custom_sector" in day_df.columns else []
 selected_sector = st.sidebar.selectbox("Filter Sector", ["All"] + sectors)
 
 sub_df = day_df if selected_sector == "All" else day_df[day_df["custom_sector"] == selected_sector]
-industries = sorted([i for i in sub_df["custom_industry"].dropna().unique() if i not in ("", "nan", "None")]) if "custom_industry" in sub_df.columns else []
+industries = sorted([str(i) for i in sub_df["custom_industry"].dropna().unique() if str(i) not in ("", "nan", "None")]) if "custom_industry" in sub_df.columns else []
 selected_industry = st.sidebar.selectbox("Filter Industry", ["All"] + industries)
 
 target_df = sub_df if selected_industry == "All" else sub_df[sub_df["custom_industry"] == selected_industry]
@@ -280,7 +325,7 @@ tab_bo, tab_vp, tab_surge, tab_backtest, tab_returns, tab_vol, tab_shp = st.tabs
     "🧪 Backtest Engine",
     "🚀 Price Returns",
     "⚡ Daily Volume Spikes",
-    "🏛️ Institutional Stakes (FII/DII)"
+    "🏛️ Institutional Stakes (FII/DII)",
 ])
 
 # ----------------- TAB 0: DAY-1 BREAKOUTS & EARLY MONEY FLOW -----------------
@@ -297,50 +342,51 @@ with tab_bo:
     with c2:
         bo_min_turnover = st.number_input(
             "Min Turnover (₹ Cr)", min_value=0.5, value=5.0, step=1.0, key="bo_turn",
-            help="Filters out illiquid penny stocks (₹5 Cr+ recommended)"
+            help="Filters out illiquid penny stocks (₹5 Cr+ recommended)",
         )
     with c3:
         bo_min_vol = st.slider(
             "Min Volume Expansion", min_value=1.0, max_value=4.0, value=1.4, step=0.1, key="bo_vol",
-            help="Triggers if either Daily RVOL OR 3D Sustained Volume vs 2M Avg exceeds this threshold"
+            help="Triggers if either Daily RVOL OR 3D Sustained Volume vs 2M Avg exceeds this threshold",
         )
     with c4:
         bo_min_strength = st.slider(
             "Min Close Strength", min_value=0.50, max_value=0.95, value=0.70, step=0.05,
-            help="0.70 = Price closed in the top 30% of today's High-Low range"
+            help="0.70 = Price closed in the top 30% of today's High-Low range",
         )
 
     bo_flag_col = "is_20d_bo" if bo_horizon == "20D High" else "is_50d_bo"
     ref_high_col = "prior_high_20d" if bo_horizon == "20D High" else "prior_high_50d"
 
     bo_candidates = latest_stocks[
-        (latest_stocks[bo_flag_col].fillna(False)) &
-        (latest_stocks["turnover_cr"] >= bo_min_turnover) &
-        (latest_stocks["close_strength"] >= bo_min_strength) &
-        ((latest_stocks["rvol"] >= bo_min_vol) | (latest_stocks["sustained_vol_ratio"] >= bo_min_vol))
+        (latest_stocks[bo_flag_col].fillna(False))
+        & (latest_stocks["turnover_cr"] >= bo_min_turnover)
+        & (latest_stocks["close_strength"] >= bo_min_strength)
+        & ((latest_stocks["rvol"] >= bo_min_vol) | (latest_stocks["sustained_vol_ratio"] >= bo_min_vol))
     ].copy()
 
     if not bo_candidates.empty:
         bo_candidates["pct_above_res"] = ((bo_candidates["close"] - bo_candidates[ref_high_col]) / bo_candidates[ref_high_col]) * 100
         bo_candidates["flow_score"] = (
-            (bo_candidates[["rvol", "sustained_vol_ratio"]].max(axis=1) * 40) +
-            (bo_candidates["close_strength"] * 30) +
-            (np.log1p(bo_candidates["turnover_cr"]) * 10)
+            (bo_candidates[["rvol", "sustained_vol_ratio"]].max(axis=1) * 40)
+            + (bo_candidates["close_strength"] * 30)
+            + (np.log1p(bo_candidates["turnover_cr"]) * 10)
         ).round(1)
         bo_candidates = bo_candidates.sort_values("flow_score", ascending=False)
 
     m_bo1, m_bo2, m_bo3 = st.columns(3)
     m_bo1.metric("Day-1 Breakout Stocks", f"{len(bo_candidates)}")
     m_bo2.metric("Total Breakout Turnover", f"₹{bo_candidates['turnover_cr'].sum():,.1f} Cr" if not bo_candidates.empty else "₹0.0 Cr")
-    top_sec_name = bo_candidates["custom_industry"].value_counts().index[0] if not bo_candidates.empty and "custom_industry" in bo_candidates.columns else "—"
+    top_sec_name = (
+        str(bo_candidates["custom_industry"].value_counts().index[0])
+        if not bo_candidates.empty and "custom_industry" in bo_candidates.columns
+        else "—"
+    )
     m_bo3.metric("Most Active Industry Today", top_sec_name)
 
     st.markdown("#### 🚀 Day-1 Breakout Leaderboard (Includes New Listings & Standalone Leaders)")
     if not bo_candidates.empty:
-        bo_cols = [
-            "symbol", "company_name", "custom_industry", "close", "return_1d",
-            "pct_above_res", "rvol", "sustained_vol_ratio", "close_strength", "turnover_cr", "flow_score"
-        ]
+        bo_cols = ["symbol", "company_name", "custom_industry", "close", "return_1d", "pct_above_res", "rvol", "sustained_vol_ratio", "close_strength", "turnover_cr", "flow_score"]
         avail_bo_cols = [c for c in bo_cols if c in bo_candidates.columns]
 
         st.dataframe(
@@ -368,7 +414,7 @@ with tab_bo:
                 "Turnover (₹ Cr)": "₹{:.2f} Cr",
                 "Flow Score": "{:.1f}",
             }),
-            width="stretch"
+            width="stretch",
         )
     else:
         st.info("No stocks matched the strict Day-1 breakout criteria today. Try lowering Min Turnover or Min Volume Expansion.")
@@ -379,8 +425,8 @@ with tab_bo:
     all_today = day_df[(day_df["trade_date"] == latest_date) & (day_df["turnover_cr"] >= 2.0)].copy()
     if not all_today.empty and "custom_industry" in all_today.columns:
         all_today["is_active_thrust"] = (
-            (all_today["return_1d"] > 1.0) &
-            ((all_today["rvol"] >= 1.3) | (all_today["sustained_vol_ratio"] >= 1.3) | (all_today["is_20d_bo"].fillna(False)))
+            (all_today["return_1d"] > 1.0)
+            & ((all_today["rvol"] >= 1.3) | (all_today["sustained_vol_ratio"] >= 1.3) | (all_today["is_20d_bo"].fillna(False)))
         )
         breadth_df = (
             all_today.groupby("custom_industry", observed=True)
@@ -416,7 +462,7 @@ with tab_bo:
                     "Avg 1D Return": "{:+.2f}%",
                     "Industry Turnover (₹ Cr)": "₹{:.1f} Cr",
                 }),
-                width="stretch"
+                width="stretch",
             )
         else:
             st.info("No broad multi-stock industry thrust detected today.")
@@ -425,13 +471,12 @@ with tab_bo:
 with tab_vp:
     st.markdown("### 📊 Daily Volume Profile & Buy/Sell Delta Outlier Scanner")
     st.caption(
-        "Uses intraday 5-minute data (no login required via Yahoo Finance) to build the Volume Profile (POC, VAH, VAL) "
-        "and detect normalized Buy/Sell Delta outliers for daily Buy/Sell confirmation."
+        "Uses intraday 5-minute data (no login required via Yahoo Finance) to build the Volume Profile (POC, VAH, VAL), "
+        "detect normalized Buy/Sell Delta outliers, and spot multi-day or long-period range accumulation."
     )
 
     col_vp1, col_vp2, col_vp3, col_vp4 = st.columns([2, 1, 1, 1])
 
-    # Suggest top liquid/breakout stocks from today's dataset as quick picks
     default_symbols = ["HDFCBANK", "ICICIBANK", "SBIN", "RELIANCE", "TCS", "INFY"]
     if not latest_stocks.empty and "symbol" in latest_stocks.columns:
         top_liquid_syms = (
@@ -456,7 +501,6 @@ with tab_vp:
     with col_vp4:
         z_threshold = st.slider("Outlier Delta Z-Score", min_value=1.0, max_value=3.0, value=1.5, step=0.1, key="vp_z")
 
-    # Mode Switch: Single Stock Deep-Dive vs Multi-Stock Batch Scanner
     vp_mode = st.radio(
         "Analysis Mode",
         [
@@ -465,7 +509,7 @@ with tab_vp:
             "Backtest Setup (60D Intraday)",
         ],
         horizontal=True,
-        key="vp_mode"
+        key="vp_mode",
     )
 
     def analyze_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float):
@@ -477,7 +521,6 @@ with tab_vp:
         if len(unique_days) < 3:
             return None
 
-        # Daily Delta Aggregation across all fetched sessions for Z-score baseline
         daily_delta = (
             intra.groupby("trade_day", as_index=False, observed=True)
             .agg(
@@ -497,11 +540,10 @@ with tab_vp:
         daily_delta["delta_std"] = daily_delta["net_delta"].shift(1).rolling(15, min_periods=3).std().replace(0, np.nan)
         daily_delta["delta_z"] = ((daily_delta["net_delta"] - daily_delta["delta_mean"]) / daily_delta["delta_std"]).fillna(0.0)
 
-        # Restrict Volume Profile calculation to the chosen lookback window
         window_days = unique_days[-lookback:]
         vp_slice = intra[intra["trade_day"].isin(window_days)].copy()
 
-        price_min, price_max = vp_slice["Low"].min(), vp_slice["High"].max()
+        price_min, price_max = float(vp_slice["Low"].min()), float(vp_slice["High"].max())
         if price_max <= price_min:
             return None
 
@@ -518,30 +560,52 @@ with tab_vp:
             )
             .reset_index()
         )
-        profile["price_mid"] = profile["price_bin"].apply(lambda iv: round((iv.left + iv.right) / 2.0, 2))
-        profile["price_range"] = profile["price_bin"].apply(lambda iv: f"₹{iv.left:.1f} - ₹{iv.right:.1f}")
+        profile["price_mid"] = profile["price_bin"].apply(lambda iv: round((float(iv.left) + float(iv.right)) / 2.0, 2))
+        profile["price_range"] = profile["price_bin"].apply(lambda iv: f"₹{float(iv.left):.1f} - ₹{float(iv.right):.1f}")
 
-        # Point of Control (POC) = price bin with maximum total volume
         poc_idx = profile["total_vol"].idxmax()
         poc_price = float(profile.loc[poc_idx, "price_mid"])
 
-        # Value Area (70% of total volume expanding outward from POC)
-        total_profile_vol = profile["total_vol"].sum()
+        total_profile_vol = float(profile["total_vol"].sum())
         target_va_vol = total_profile_vol * 0.70
         sorted_by_vol = profile.sort_values("total_vol", ascending=False)
         cum_vol = 0.0
         va_prices = []
         for _, r in sorted_by_vol.iterrows():
-            cum_vol += r["total_vol"]
-            va_prices.append(r["price_mid"])
+            cum_vol += float(r["total_vol"])
+            va_prices.append(float(r["price_mid"]))
             if cum_vol >= target_va_vol:
                 break
         vah_price = max(va_prices) if va_prices else poc_price
         val_price = min(va_prices) if va_prices else poc_price
 
+        # Multi-day accumulation metrics (last 5 sessions)
+        recent_5 = daily_delta.tail(5)
+        cum_delta_5d = float(recent_5["net_delta"].sum())
+        cum_vol_5d = float(recent_5["total_vol"].sum())
+        delta_pct_5d = (cum_delta_5d / cum_vol_5d * 100.0) if cum_vol_5d > 0 else 0.0
+        pos_delta_days_5d = int((recent_5["net_delta"] > 0).sum())
+        price_chg_5d = (
+            ((float(recent_5["close"].iloc[-1]) / float(recent_5["close"].iloc[0])) - 1.0) * 100.0
+            if len(recent_5) >= 2 and float(recent_5["close"].iloc[0]) > 0
+            else 0.0
+        )
+
+        # Long-period range / base accumulation metrics
+        va_width_pct = ((vah_price - val_price) / poc_price * 100.0) if poc_price > 0 else 100.0
+        top_5_vol = float(profile.sort_values("total_vol", ascending=False)["total_vol"].head(5).sum())
+        vol_concentration_pct = (top_5_vol / total_profile_vol * 100.0) if total_profile_vol > 0 else 0.0
+        window_daily = daily_delta[daily_delta["trade_day"].isin(window_days)].copy()
+        win_delta_sum = float(window_daily["net_delta"].sum())
+        win_vol_sum = float(window_daily["total_vol"].sum())
+        win_delta_pct = (win_delta_sum / win_vol_sum * 100.0) if win_vol_sum > 0 else 0.0
+        half_idx = max(1, len(window_daily) // 2)
+        first_half_avg_vol = float(window_daily["total_vol"].iloc[:half_idx].mean())
+        second_half_avg_vol = float(window_daily["total_vol"].iloc[half_idx:].mean())
+        vol_building = second_half_avg_vol >= first_half_avg_vol * 1.10
+
         latest_row = daily_delta.iloc[-1]
         ltp = float(latest_row["close"])
-        day_open = float(latest_row["open"])
         day_high = float(latest_row["high"])
         day_low = float(latest_row["low"])
         close_pos = ((ltp - day_low) / (day_high - day_low)) if day_high > day_low else 0.5
@@ -550,16 +614,49 @@ with tab_vp:
         latest_delta_pct = float(latest_row["delta_pct"])
         latest_z = float(latest_row["delta_z"])
 
-        # Signal Logic combining Volume Profile Location + Delta Outlier + Price Response
+        is_accumulating = (
+            len(recent_5) >= 3
+            and pos_delta_days_5d >= 3
+            and delta_pct_5d >= 5.0
+            and price_chg_5d >= -0.5
+            and ltp >= poc_price * 0.99
+        )
+        is_base_accum = (
+            len(window_daily) >= 10
+            and va_width_pct <= 12.0
+            and vol_concentration_pct >= 35.0
+            and win_delta_pct >= 2.0
+            and ltp >= poc_price * 0.99
+        )
+
         if latest_z >= z_thresh and ltp > vah_price and close_pos >= 0.65:
             signal = "🟢 STRONG BUY (VAH Breakout + Delta Surge)"
             reason = f"Price broke above VAH (₹{vah_price:.1f}) with +{latest_z:.1f}σ aggressive buying delta."
-        elif latest_z >= z_thresh and ltp >= val_price and ltp <= vah_price and close_pos >= 0.60:
+        elif latest_z >= z_thresh and val_price <= ltp <= vah_price and close_pos >= 0.60:
             signal = "🟢 BUY (Value Area Bounce + Absorption)"
             reason = f"Positive delta outlier (+{latest_z:.1f}σ) pushing price off VAL/POC (₹{poc_price:.1f})."
+        elif is_base_accum and ltp > vah_price:
+            signal = "🟢 STRONG BUY (Base Accumulation Breakout)"
+            reason = (
+                f"Breaking above tight {va_width_pct:.1f}% Value Area (₹{val_price:.1f}–₹{vah_price:.1f}) "
+                f"with {vol_concentration_pct:.0f}% volume concentrated around POC ₹{poc_price:.1f}."
+            )
+        elif is_base_accum:
+            build_note = " and volume is building" if vol_building else ""
+            signal = "🟢 BUY / ACCUMULATE (Long-Term Base Coiling)"
+            reason = (
+                f"Tight {va_width_pct:.1f}% range over {len(window_daily)} sessions with {vol_concentration_pct:.0f}% "
+                f"volume packed near POC (₹{poc_price:.1f}), net delta {win_delta_pct:+.1f}%{build_note}."
+            )
+        elif is_accumulating:
+            signal = "🟢 BUY (Multi-Day Price & Volume Accumulation)"
+            reason = (
+                f"{pos_delta_days_5d}/5 sessions positive delta ({delta_pct_5d:+.1f}% of 5D vol) "
+                f"with price {price_chg_5d:+.1f}% holding near/above POC (₹{poc_price:.1f})."
+            )
         elif latest_z >= z_thresh and close_pos < 0.40:
             signal = "🔴 SELL / TRAP (Buy Exhaustion / Absorption)"
-            reason = f"Heavy positive delta (+{latest_z:.1f}σ) failed to hold highs (close in bottom {100*(1-close_pos):.0f}%)—passive sellers absorbing."
+            reason = f"Heavy positive delta (+{latest_z:.1f}σ) failed to hold highs (close in bottom {100 * (1 - close_pos):.0f}%)—passive sellers absorbing."
         elif latest_z <= -z_thresh and ltp < val_price:
             signal = "🔴 STRONG SELL (VAL Breakdown + Sell Delta)"
             reason = f"Price broke below VAL (₹{val_price:.1f}) on -{abs(latest_z):.1f}σ aggressive selling."
@@ -576,6 +673,8 @@ with tab_vp:
             "poc": poc_price,
             "vah": vah_price,
             "val": val_price,
+            "va_width_pct": va_width_pct,
+            "vol_conc_pct": vol_concentration_pct,
             "net_delta": latest_delta,
             "delta_pct": latest_delta_pct,
             "delta_z": latest_z,
@@ -599,16 +698,16 @@ with tab_vp:
             k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric("Latest Close", f"₹{res['ltp']:.2f}")
             k2.metric("Point of Control (POC)", f"₹{res['poc']:.2f}")
-            k3.metric("Value Area (VAL – VAH)", f"₹{res['val']:.1f} – ₹{res['vah']:.1f}")
+            k3.metric("Value Area (VAL – VAH)", f"₹{res['val']:.1f} – ₹{res['vah']:.1f}", f"{res['va_width_pct']:.1f}% wide")
             k4.metric("Today Net Delta", f"{res['net_delta']:+,.0f}", f"{res['delta_pct']:+.1f}% of Vol")
-            k5.metric("Delta Outlier Z-Score", f"{res['delta_z']:+.2f}σ")
+            k5.metric("Delta Outlier Z-Score", f"{res['delta_z']:+.2f}σ", f"{res['vol_conc_pct']:.0f}% top-5 conc.")
 
             col_chart1, col_chart2 = st.columns(2)
             with col_chart1:
                 st.markdown(f"#### 📦 Volume Profile by Price Level (Last {vp_lookback_days} Days)")
                 prof_chart = (
                     res["profile"]
-                    .groupby("price_mid", as_index=True)[["buy_vol", "sell_vol"]]
+                    .groupby("price_mid", as_index=True, observed=True)[["buy_vol", "sell_vol"]]
                     .sum()
                     .rename(columns={"buy_vol": "Buy Volume", "sell_vol": "Sell Volume"})
                 )
@@ -632,7 +731,7 @@ with tab_vp:
                     "total_vol": "Total Volume",
                     "buy_vol": "Est. Buy Vol",
                     "sell_vol": "Est. Sell Vol",
-                    "net_delta": "Zone Net Delta"
+                    "net_delta": "Zone Net Delta",
                 })
                 .style.format({
                     "Total Volume": "{:,.0f}",
@@ -640,7 +739,7 @@ with tab_vp:
                     "Est. Sell Vol": "{:,.0f}",
                     "Zone Net Delta": "{:+,.0f}",
                 }),
-                width="stretch"
+                width="stretch",
             )
 
     # --- MODE B: BATCH SCAN TOP 15 CANDIDATES ---
@@ -665,6 +764,7 @@ with tab_vp:
                         "Delta Z-Score": r["delta_z"],
                         "Setup Notes": r["reason"],
                     })
+                gc.collect()
                 prog.progress((idx + 1) / len(scan_list))
 
             if results:
@@ -679,7 +779,7 @@ with tab_vp:
                         "Delta %": "{:+.1f}%",
                         "Delta Z-Score": "{:+.2f}σ",
                     }),
-                    width="stretch"
+                    width="stretch",
                 )
             else:
                 st.warning("No intraday results returned from Yahoo Finance right now.")
@@ -687,7 +787,7 @@ with tab_vp:
     # --- MODE C: BACKTEST VOLUME PROFILE + DELTA OUTLIER SETUP (60D) ---
     else:
         st.caption(
-            "Replays the exact Volume Profile (POC/VAH/VAL) + Delta Z-Score rules over the past 60 calendar days "
+            "Replays the exact Volume Profile (POC/VAH/VAL) + Delta Z-Score + Accumulation rules over the past 60 calendar days "
             "of 5-minute intraday data (~40 trading sessions) with zero lookahead bias."
         )
 
@@ -700,7 +800,7 @@ with tab_vp:
             bt_side = st.radio("Filter Side", ["Both (Long & Short)", "Long Only", "Short Only"], horizontal=True, key="vp_bt_side")
 
         if st.button("🧪 Run Volume Profile Backtest", key="run_vp_bt"):
-            targets = [active_sym] if bt_scope == "Active Symbol Only" else symbol_options[:10]
+            targets = [active_sym] if bt_scope == "Active Symbol Only" else symbol_options[:5]
             all_trades = []
             prog = st.progress(0)
             for idx, sym in enumerate(targets):
@@ -734,7 +834,7 @@ with tab_vp:
                     m1, m2, m3, m4 = st.columns(4)
                     m1.metric("Total Signals", f"{len(trades_df)}", f"{len(matured)} closed")
                     m2.metric(f"Win Rate (+{bt_hold}D)", f"{win_rate:.1f}%")
-                    m3.metric(f"Avg Strategy Return", f"{avg_ret:+.2f}%")
+                    m3.metric("Avg Strategy Return", f"{avg_ret:+.2f}%")
                     m4.metric("Profit Factor", f"{pf:.2f}" if np.isfinite(pf) else "∞")
 
                     curve = matured.groupby("Date", as_index=False, observed=True)["Strategy Ret %"].mean().sort_values("Date")
@@ -756,9 +856,8 @@ with tab_vp:
                             "Fwd +10D %": "{:+.2f}%",
                             "Strategy Ret %": "{:+.2f}%",
                         }, na_rep="Open"),
-                        width="stretch"
+                        width="stretch",
                     )
-
 
 # ----------------- TAB 2: 3-4 DAY POSITIVE SECTORS + 2-MONTH VOLUME SURGE -----------------
 with tab_surge:
@@ -768,18 +867,26 @@ with tab_surge:
     col_s1, col_s2, col_s3 = st.columns(3)
     with col_s1:
         lookback_days = st.radio(
-            "Lookback Period for Positive Momentum", [3, 4], horizontal=True,
-            format_func=lambda x: f"Last {x} Trading Days"
+            "Lookback Period for Positive Momentum",
+            [3, 4],
+            horizontal=True,
+            format_func=lambda x: f"Last {x} Trading Days",
         )
     with col_s2:
         min_surge_mult = st.slider(
-            "Minimum 2-Month Volume Surge", min_value=0.8, max_value=4.0, value=1.2, step=0.1,
-            help="1.2x means trading at 120% of its trailing 2-month average turnover"
+            "Minimum 2-Month Volume Surge",
+            min_value=0.8,
+            max_value=4.0,
+            value=1.2,
+            step=0.1,
+            help="1.2x means trading at 120% of its trailing 2-month average turnover",
         )
     with col_s3:
         group_level = st.radio(
-            "Classification Level", ["custom_sector", "custom_industry"], horizontal=True,
-            format_func=lambda x: "Coarse (Sector)" if x == "custom_sector" else "Granular (Industry)"
+            "Classification Level",
+            ["custom_sector", "custom_industry"],
+            horizontal=True,
+            format_func=lambda x: "Coarse (Sector)" if x == "custom_sector" else "Granular (Industry)",
         )
 
     ret_col_target = f"return_{lookback_days}d"
@@ -791,7 +898,7 @@ with tab_surge:
                 turnover_cr=("turnover_cr", "sum"),
                 avg_return=(ret_col_target, "mean"),
                 ret_1d=("return_1d", "mean"),
-                stock_count=("isin", "nunique")
+                stock_count=("isin", "nunique"),
             )
             .reset_index()
             .sort_values([group_level, "trade_date"])
@@ -805,8 +912,7 @@ with tab_surge:
 
         latest_sec = sec_agg[sec_agg["trade_date"] == latest_date].copy()
         qualified_sectors = latest_sec[
-            (latest_sec["avg_return"] > 0) &
-            (latest_sec["surge_2m_mult"] >= min_surge_mult)
+            (latest_sec["avg_return"] > 0) & (latest_sec["surge_2m_mult"] >= min_surge_mult)
         ].sort_values("surge_2m_mult", ascending=False)
 
         if not qualified_sectors.empty:
@@ -820,7 +926,7 @@ with tab_surge:
                     "turnover_cr": "Today's Turnover (₹ Cr)",
                     "turnover_2m_sma": "2-Month Avg Turnover (₹ Cr)",
                     "surge_2m_mult": "2M Volume Surge Ratio",
-                    "stock_count": "Total Stocks"
+                    "stock_count": "Total Stocks",
                 })
                 .style.format({
                     f"Avg {lookback_days}D Return": "{:+.2f}%",
@@ -828,9 +934,9 @@ with tab_surge:
                     "Today's Turnover (₹ Cr)": "₹{:.1f} Cr",
                     "2-Month Avg Turnover (₹ Cr)": "₹{:.1f} Cr",
                     "2M Volume Surge Ratio": "{:.2f}x",
-                    "Total Stocks": "{:.0f}"
+                    "Total Stocks": "{:.0f}",
                 }),
-                width="stretch"
+                width="stretch",
             )
 
             st.markdown("#### 🎯 Leading Stocks in Surging Positive Sectors")
@@ -848,16 +954,16 @@ with tab_surge:
                         ret_col_target: f"{lookback_days}D Return",
                         "return_1d": "1D Return",
                         "turnover_cr": "Turnover (₹ Cr)",
-                        "rvol": "Daily RVOL"
+                        "rvol": "Daily RVOL",
                     })
                     .style.format({
                         "close": "₹{:.2f}",
                         f"{lookback_days}D Return": "{:+.2f}%",
                         "1D Return": "{:+.2f}%",
                         "Turnover (₹ Cr)": "₹{:.2f} Cr",
-                        "Daily RVOL": "{:.2f}x"
+                        "Daily RVOL": "{:.2f}x",
                     }),
-                    width="stretch"
+                    width="stretch",
                 )
         else:
             st.info(f"No sectors met both criteria: Positive {lookback_days}-day return (> 0%) and 2-Month volume surge ≥ {min_surge_mult}x.")
@@ -870,7 +976,7 @@ with tab_backtest:
         "Select Strategy to Backtest",
         ["Day-1 Stock Breakouts (Money Flow)", "Positive Sectors + 2M Volume Surge (3-4D)"],
         horizontal=True,
-        key="bt_strategy_selector"
+        key="bt_strategy_selector",
     )
 
     all_dates = sorted(day_df["trade_date"].dropna().unique())
@@ -881,7 +987,6 @@ with tab_backtest:
     min_available_date = pd.Timestamp(all_dates[0]).date()
     max_available_date = pd.Timestamp(all_dates[-1]).date()
 
-    # ================= STRATEGY A: DAY-1 STOCK BREAKOUTS =================
     if bt_strategy == "Day-1 Stock Breakouts (Money Flow)":
         st.caption("Simulates buying stocks on the close of Day-1 resistance breakouts backed by volume accumulation and strong range closes.")
 
@@ -923,11 +1028,11 @@ with tab_backtest:
             date_mask = (trade_dates_only >= bt_from) & (trade_dates_only <= bt_till)
 
             triggers = bt_df[
-                date_mask &
-                (bt_df[bo_col].fillna(False)) &
-                (bt_df["turnover_cr"] >= bt_bo_turn) &
-                (bt_df["close_strength"] >= bt_bo_str) &
-                ((bt_df["rvol"] >= bt_bo_vol) | (bt_df["sustained_vol_ratio"] >= bt_bo_vol))
+                date_mask
+                & (bt_df[bo_col].fillna(False))
+                & (bt_df["turnover_cr"] >= bt_bo_turn)
+                & (bt_df["close_strength"] >= bt_bo_str)
+                & ((bt_df["rvol"] >= bt_bo_vol) | (bt_df["sustained_vol_ratio"] >= bt_bo_vol))
             ].copy().sort_values("trade_date", ascending=False)
 
             target_ret_col = f"fwd_{bt_hold_days}d"
@@ -959,21 +1064,14 @@ with tab_backtest:
                 m5.metric("Profit Factor", f"{profit_factor:.2f}" if np.isfinite(profit_factor) else "∞")
 
                 if matured_count > 0:
-                    daily_curve = (
-                        matured.groupby("trade_date", as_index=False, observed=True)[target_ret_col]
-                        .mean()
-                        .sort_values("trade_date")
-                    )
+                    daily_curve = matured.groupby("trade_date", as_index=False, observed=True)[target_ret_col].mean().sort_values("trade_date")
                     daily_curve["Cumulative Return (%)"] = ((1.0 + daily_curve[target_ret_col] / 100.0).cumprod() - 1.0) * 100.0
                     st.markdown(f"#### 📈 Cumulative Strategy Curve (+{bt_hold_days}D Holding Cohorts)")
                     st.line_chart(daily_curve.set_index("trade_date")["Cumulative Return (%)"])
 
                 st.markdown("#### 📋 Historical Breakout Trade Log")
                 triggers["Signal Date"] = triggers["trade_date"].dt.strftime("%Y-%m-%d")
-                log_cols = [
-                    "Signal Date", "symbol", "custom_industry", "close", "turnover_cr",
-                    "rvol", "sustained_vol_ratio", "fwd_5d", "fwd_10d", "fwd_20d", "peak_gain_20d"
-                ]
+                log_cols = ["Signal Date", "symbol", "custom_industry", "close", "turnover_cr", "rvol", "sustained_vol_ratio", "fwd_5d", "fwd_10d", "fwd_20d", "peak_gain_20d"]
                 avail_log_cols = [c for c in log_cols if c in triggers.columns]
 
                 st.dataframe(
@@ -1000,10 +1098,9 @@ with tab_backtest:
                         "+20D Ret": "{:+.2f}%",
                         "Max 20D Peak": "{:+.2f}%",
                     }, na_rep="Open"),
-                    width="stretch"
+                    width="stretch",
                 )
 
-    # ================= STRATEGY B: SECTOR MOMENTUM (3-4D) =================
     else:
         st.caption("Evaluate how sectors performed after meeting positive 3-4 day return and 2-month volume surge conditions.")
 
@@ -1020,14 +1117,18 @@ with tab_backtest:
         col_b5, col_b6 = st.columns(2)
         with col_b5:
             bt_group = st.radio(
-                "Classification Level", ["custom_sector", "custom_industry"], horizontal=True, key="bt_group",
-                format_func=lambda x: "Sector" if x == "custom_sector" else "Industry"
+                "Classification Level",
+                ["custom_sector", "custom_industry"],
+                horizontal=True,
+                key="bt_group",
+                format_func=lambda x: "Sector" if x == "custom_sector" else "Industry",
             )
         with col_b6:
             bt_fwd_horizon = st.selectbox(
-                "Benchmark Forward Horizon", ["fwd_return_5d", "fwd_return_10d", "fwd_return_20d"],
+                "Benchmark Forward Horizon",
+                ["fwd_return_5d", "fwd_return_10d", "fwd_return_20d"],
                 key="sec_bt_fwd",
-                format_func=lambda x: {"fwd_return_5d": "+5 Days", "fwd_return_10d": "+10 Days", "fwd_return_20d": "+20 Days (1 Month)"}[x]
+                format_func=lambda x: {"fwd_return_5d": "+5 Days", "fwd_return_10d": "+10 Days", "fwd_return_20d": "+20 Days (1 Month)"}[x],
             )
 
         if bt_from > bt_till:
@@ -1041,7 +1142,7 @@ with tab_backtest:
                 .agg(
                     turnover_cr=("turnover_cr", "sum"),
                     sector_return_1d=("return_1d", "mean"),
-                    lookback_ret=(ret_target_col, "mean")
+                    lookback_ret=(ret_target_col, "mean"),
                 )
                 .reset_index()
                 .sort_values([bt_group, "trade_date"])
@@ -1053,7 +1154,6 @@ with tab_backtest:
             )
             sec_hist["surge_2m_mult"] = (sec_hist["turnover_cr"] / sec_hist["turnover_2m_sma"].replace(0, np.nan)).round(2)
 
-            # Vectorized log-return compounding
             sec_hist["log_ret"] = np.log1p((sec_hist["sector_return_1d"].fillna(0.0) / 100.0).clip(lower=-0.99))
             grp_sec = sec_hist.groupby(bt_group, observed=True)["log_ret"]
 
@@ -1088,10 +1188,7 @@ with tab_backtest:
                 m4.metric("Best Forward Return", f"{best_ret:+.2f}%")
 
                 signals_df["trigger_date"] = signals_df["trade_date"].dt.strftime("%Y-%m-%d")
-                display_cols = [
-                    "trigger_date", bt_group, "lookback_ret", "turnover_cr",
-                    "surge_2m_mult", "fwd_return_5d", "fwd_return_10d", "fwd_return_20d"
-                ]
+                display_cols = ["trigger_date", bt_group, "lookback_ret", "turnover_cr", "surge_2m_mult", "fwd_return_5d", "fwd_return_10d", "fwd_return_20d"]
 
                 st.dataframe(
                     signals_df[display_cols]
@@ -1103,7 +1200,7 @@ with tab_backtest:
                         "surge_2m_mult": "2M Surge Multiple",
                         "fwd_return_5d": "Next +5D Ret",
                         "fwd_return_10d": "Next +10D Ret",
-                        "fwd_return_20d": "Next +20D Ret"
+                        "fwd_return_20d": "Next +20D Ret",
                     })
                     .style.format({
                         f"{bt_lookback}D Trailing Ret": "{:+.2f}%",
@@ -1111,9 +1208,9 @@ with tab_backtest:
                         "2M Surge Multiple": "{:.2f}x",
                         "Next +5D Ret": "{:+.2f}%",
                         "Next +10D Ret": "{:+.2f}%",
-                        "Next +20D Ret": "{:+.2f}%"
+                        "Next +20D Ret": "{:+.2f}%",
                     }, na_rep="Ongoing"),
-                    width="stretch"
+                    width="stretch",
                 )
 
 # ----------------- TAB 4: RETURNS -----------------
@@ -1130,8 +1227,8 @@ with tab_returns:
         horizontal=True,
         format_func=lambda x: {
             "return_1d": "1 Day", "return_3d": "3 Days", "return_4d": "4 Days",
-            "return_1w": "1 Week (5D)", "return_1m": "1 Month (21D)"
-        }.get(x, x)
+            "return_1w": "1 Week (5D)", "return_1m": "1 Month (21D)",
+        }.get(x, x),
     )
 
     if "custom_industry" in latest_stocks.columns:
@@ -1171,7 +1268,7 @@ with tab_vol:
                 "return_1d": "1D Return",
                 "vol_sma_20": "20D Avg Volume",
                 "rvol": "RVOL Multiple",
-                "turnover_cr": "Turnover (₹ Cr)"
+                "turnover_cr": "Turnover (₹ Cr)",
             })
             .style.format({
                 "close": "₹{:.2f}",
@@ -1179,9 +1276,9 @@ with tab_vol:
                 "volume": "{:,.0f}",
                 "20D Avg Volume": "{:,.0f}",
                 "RVOL Multiple": "{:.2f}x",
-                "Turnover (₹ Cr)": "₹{:.2f} Cr"
+                "Turnover (₹ Cr)": "₹{:.2f} Cr",
             }),
-            width="stretch"
+            width="stretch",
         )
     else:
         st.info(f"No stocks found with RVOL ≥ {min_rvol}x and Turnover ≥ ₹{min_turnover} Cr today.")
@@ -1231,7 +1328,7 @@ with tab_shp:
             shp_fmt = {
                 "FIIs": "{:.2f}%", "FIIs_delta": "{:+.2f}%",
                 "DIIs": "{:.2f}%", "DIIs_delta": "{:+.2f}%",
-                "Promoters": "{:.2f}%", "Promoters_delta": "{:+.2f}%"
+                "Promoters": "{:.2f}%", "Promoters_delta": "{:+.2f}%",
             }
             active_shp_fmt = {k: v for k, v in shp_fmt.items() if k in avail_shp_cols}
 
