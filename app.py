@@ -145,62 +145,50 @@ def backtest_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float, ho
             is_accum = (
                 len(recent_5) >= 3
                 and pos_days_5d >= 3
-                and delta_pct_5d >= 5.0
-                and price_chg_5d >= -0.5
-                and ltp >= poc * 0.99
+                and delta_pct_5d >= 1.5
+                and price_chg_5d >= -1.0
+                and ltp >= poc * 0.985
             )
 
             # Long-period base / range accumulation check
             va_width_pct = ((vah - val) / poc * 100.0) if poc > 0 else 100.0
-            top_5_vol = float(prof.sort_values("Volume", ascending=False)["Volume"].head(5).sum())
-            vol_conc_pct = (top_5_vol / total_v * 100.0) if total_v > 0 else 0.0
+            top_n = max(3, int(round(len(prof) * 0.20)))
+            top_n_vol = float(prof.sort_values("Volume", ascending=False)["Volume"].head(top_n).sum())
+            vol_conc_pct = (top_n_vol / total_v * 100.0) if total_v > 0 else 0.0
             win_daily = daily.iloc[i - lookback : i]
             win_delta_sum = float(win_daily["net_delta"].sum())
             win_vol_sum = float(win_daily["total_vol"].sum())
             win_delta_pct = (win_delta_sum / win_vol_sum * 100.0) if win_vol_sum > 0 else 0.0
             is_base_accum = (
-                len(win_daily) >= 10
-                and va_width_pct <= 12.0
-                and vol_conc_pct >= 35.0
-                and win_delta_pct >= 2.0
-                and ltp >= poc * 0.99
+                len(win_daily) >= 5
+                and va_width_pct <= 16.0
+                and vol_conc_pct >= 30.0
+                and win_delta_pct >= 0.5
+                and ltp >= poc * 0.985
             )
 
-            # --- BOTTOM ACCUMULATION AFTER A FALL ---
-            # 1. Measure drawdown from the peak of the lookback window
+            # Bottom accumulation after a fall (uses poc, vol_conc_pct, win_daily)
             win_high = float(vp_slice["High"].max())
             win_low = float(vp_slice["Low"].min())
             win_range = win_high - win_low
             drawdown_pct = ((win_high - ltp) / win_high * 100.0) if win_high > 0 else 0.0
+            poc_pos_in_range = ((poc - win_low) / win_range) if win_range > 0 else 0.5
 
-            # Where is the POC located inside the overall window range? (0 = very bottom, 1 = very top)
-            poc_pos_in_range = ((poc_price - win_low) / win_range) if win_range > 0 else 0.5
+            half_idx = max(1, len(win_daily) // 2)
+            prior_half = win_daily.iloc[:half_idx]
+            recent_half = win_daily.iloc[half_idx:]
+            recent_low_min = float(recent_half["low"].min()) if not recent_half.empty else d_low
+            prior_low_min = float(prior_half["low"].min()) if not prior_half.empty else d_low
+            floor_holding = recent_low_min >= prior_low_min * 0.99
+            reclaiming_poc = (ltp >= poc * 0.985) and (price_chg_5d >= -0.5)
 
-            # 2. Recent stabilization: check the last 5 sessions stopped making lower lows and are curling up
-            recent_5 = daily_delta.tail(5)
-            prior_half = window_daily.iloc[:half_idx]
-            recent_half = window_daily.iloc[half_idx:]
-
-            recent_low_min = float(recent_half["low"].min()) if not recent_half.empty else day_low
-            prior_low_min = float(prior_half["low"].min()) if not prior_half.empty else day_low
-            floor_holding = recent_low_min >= prior_low_min * 0.99  # stopped breaking down
-    
-            # 3. Effort vs Result (Absorption): volume building while price stops falling
-            recent_5_chg = (
-                ((float(recent_5["close"].iloc[-1]) / float(recent_5["close"].iloc[0])) - 1.0) * 100.0
-                if len(recent_5) >= 2 and float(recent_5["close"].iloc[0]) > 0
-                else 0.0
-            )
-            reclaiming_poc = (ltp >= poc_price * 0.985) and (recent_5_chg >= -0.5)
-
-            # Bottom Accumulation = fallen from highs + heavy volume shelf built in lower half + floor holding + reclaiming POC
             is_bottom_accum = (
-                len(window_daily) >= 8
-                and drawdown_pct >= 6.0              # stock fell before basing
-                and poc_pos_in_range <= 0.45         # volume shelf built in the lower 45% of the range
-                and vol_concentration_pct >= 30.0    # dense volume stacked around the bottom POC
-                and floor_holding                    # stopped making lower lows
-                and reclaiming_poc                   # starting to hold/curl above the bottom POC
+                len(win_daily) >= 8
+                and drawdown_pct >= 6.0
+                and poc_pos_in_range <= 0.45
+                and vol_conc_pct >= 30.0
+                and floor_holding
+                and reclaiming_poc
             )
 
             direction = 0
@@ -210,11 +198,7 @@ def backtest_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float, ho
             elif z >= z_thresh and val <= ltp <= vah and close_pos >= 0.60:
                 signal, direction = "BUY (Value Area Bounce)", 1
             elif is_bottom_accum and close_pos >= 0.55:
-                signal = "🟢 BUY / ACCUMULATE (Bottom Base Absorption)"
-                reason = (
-                    f"Fell {drawdown_pct:.1f}% from ₹{win_high:.1f} high; {vol_concentration_pct:.0f}% volume "
-                    f"absorbed in lower-half POC (₹{poc_price:.1f}). Floor holding & curling up."
-                )
+                signal, direction = "BUY (Bottom Base Absorption)", 1
             elif is_base_accum and ltp > vah:
                 signal, direction = "STRONG BUY (Base Breakout)", 1
             elif is_base_accum:
@@ -515,7 +499,7 @@ with tab_vp:
     st.markdown("### 📊 Daily Volume Profile & Buy/Sell Delta Outlier Scanner")
     st.caption(
         "Uses intraday 5-minute data (no login required via Yahoo Finance) to build the Volume Profile (POC, VAH, VAL), "
-        "detect normalized Buy/Sell Delta outliers, and spot multi-day or long-period range accumulation."
+        "detect normalized Buy/Sell Delta outliers, and spot multi-day, base coiling, or bottom absorption accumulation."
     )
 
     col_vp1, col_vp2, col_vp3, col_vp4 = st.columns([2, 1, 1, 1])
@@ -636,8 +620,9 @@ with tab_vp:
 
         # Long-period range / base accumulation metrics
         va_width_pct = ((vah_price - val_price) / poc_price * 100.0) if poc_price > 0 else 100.0
-        top_5_vol = float(profile.sort_values("total_vol", ascending=False)["total_vol"].head(5).sum())
-        vol_concentration_pct = (top_5_vol / total_profile_vol * 100.0) if total_profile_vol > 0 else 0.0
+        top_n = max(3, int(round(len(profile) * 0.20)))
+        top_n_vol = float(profile.sort_values("total_vol", ascending=False)["total_vol"].head(top_n).sum())
+        vol_concentration_pct = (top_n_vol / total_profile_vol * 100.0) if total_profile_vol > 0 else 0.0
         window_daily = daily_delta[daily_delta["trade_day"].isin(window_days)].copy()
         win_delta_sum = float(window_daily["net_delta"].sum())
         win_vol_sum = float(window_daily["total_vol"].sum())
@@ -657,24 +642,42 @@ with tab_vp:
         latest_delta_pct = float(latest_row["delta_pct"])
         latest_z = float(latest_row["delta_z"])
 
-        top_n = max(3, int(round(len(profile) * 0.20)))
-        top_n_vol = float(profile.sort_values("total_vol", ascending=False)["total_vol"].head(top_n).sum())
-        vol_concentration_pct = (top_n_vol / total_profile_vol * 100.0) if total_profile_vol > 0 else 0.0
-
-        # More realistic accumulation & base coiling thresholds for 5m yfinance data
         is_accumulating = (
             len(recent_5) >= 3
             and pos_delta_days_5d >= 3
-            and delta_pct_5d >= 1.5          # lowered from 5.0%
-            and price_chg_5d >= -1.0         # allows mild pullback during accumulation
+            and delta_pct_5d >= 1.5
+            and price_chg_5d >= -1.0
             and ltp >= poc_price * 0.985
         )
         is_base_accum = (
-            len(window_daily) >= 5           # works even on 5/10/20 session windows
-            and va_width_pct <= 16.0         # widened from 12.0% for mid/small-caps
+            len(window_daily) >= 5
+            and va_width_pct <= 16.0
             and vol_concentration_pct >= 30.0
-            and win_delta_pct >= 0.5         # lowered from 2.0%
+            and win_delta_pct >= 0.5
             and ltp >= poc_price * 0.985
+        )
+
+        # Bottom accumulation after a fall
+        win_high = float(vp_slice["High"].max())
+        win_low = float(vp_slice["Low"].min())
+        win_range = win_high - win_low
+        drawdown_pct = ((win_high - ltp) / win_high * 100.0) if win_high > 0 else 0.0
+        poc_pos_in_range = ((poc_price - win_low) / win_range) if win_range > 0 else 0.5
+
+        prior_half = window_daily.iloc[:half_idx]
+        recent_half = window_daily.iloc[half_idx:]
+        recent_low_min = float(recent_half["low"].min()) if not recent_half.empty else day_low
+        prior_low_min = float(prior_half["low"].min()) if not prior_half.empty else day_low
+        floor_holding = recent_low_min >= prior_low_min * 0.99
+        reclaiming_poc = (ltp >= poc_price * 0.985) and (price_chg_5d >= -0.5)
+
+        is_bottom_accum = (
+            len(window_daily) >= 8
+            and drawdown_pct >= 6.0
+            and poc_pos_in_range <= 0.45
+            and vol_concentration_pct >= 30.0
+            and floor_holding
+            and reclaiming_poc
         )
 
         if latest_z >= z_thresh and ltp > vah_price and close_pos >= 0.65:
@@ -683,6 +686,12 @@ with tab_vp:
         elif latest_z >= z_thresh and val_price <= ltp <= vah_price and close_pos >= 0.60:
             signal = "🟢 BUY (Value Area Bounce + Absorption)"
             reason = f"Positive delta outlier (+{latest_z:.1f}σ) pushing price off VAL/POC (₹{poc_price:.1f})."
+        elif is_bottom_accum and close_pos >= 0.55:
+            signal = "🟢 BUY / ACCUMULATE (Bottom Base Absorption)"
+            reason = (
+                f"Fell {drawdown_pct:.1f}% from ₹{win_high:.1f} high; {vol_concentration_pct:.0f}% volume "
+                f"absorbed in lower-half POC (₹{poc_price:.1f}). Floor holding & curling up."
+            )
         elif is_base_accum and ltp > vah_price:
             signal = "🟢 STRONG BUY (Base Accumulation Breakout)"
             reason = (
@@ -748,7 +757,7 @@ with tab_vp:
             k2.metric("Point of Control (POC)", f"₹{res['poc']:.2f}")
             k3.metric("Value Area (VAL – VAH)", f"₹{res['val']:.1f} – ₹{res['vah']:.1f}", f"{res['va_width_pct']:.1f}% wide")
             k4.metric("Today Net Delta", f"{res['net_delta']:+,.0f}", f"{res['delta_pct']:+.1f}% of Vol")
-            k5.metric("Delta Outlier Z-Score", f"{res['delta_z']:+.2f}σ", f"{res['vol_conc_pct']:.0f}% top-5 conc.")
+            k5.metric("Delta Outlier Z-Score", f"{res['delta_z']:+.2f}σ", f"{res['vol_conc_pct']:.0f}% top conc.")
 
             col_chart1, col_chart2 = st.columns(2)
             with col_chart1:
