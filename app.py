@@ -166,12 +166,55 @@ def backtest_symbol_vp(sym: str, lookback: int, n_bins: int, z_thresh: float, ho
                 and ltp >= poc * 0.99
             )
 
+            # --- BOTTOM ACCUMULATION AFTER A FALL ---
+            # 1. Measure drawdown from the peak of the lookback window
+            win_high = float(vp_slice["High"].max())
+            win_low = float(vp_slice["Low"].min())
+            win_range = win_high - win_low
+            drawdown_pct = ((win_high - ltp) / win_high * 100.0) if win_high > 0 else 0.0
+
+            # Where is the POC located inside the overall window range? (0 = very bottom, 1 = very top)
+            poc_pos_in_range = ((poc_price - win_low) / win_range) if win_range > 0 else 0.5
+
+            # 2. Recent stabilization: check the last 5 sessions stopped making lower lows and are curling up
+            recent_5 = daily_delta.tail(5)
+            prior_half = window_daily.iloc[:half_idx]
+            recent_half = window_daily.iloc[half_idx:]
+
+            recent_low_min = float(recent_half["low"].min()) if not recent_half.empty else day_low
+            prior_low_min = float(prior_half["low"].min()) if not prior_half.empty else day_low
+            floor_holding = recent_low_min >= prior_low_min * 0.99  # stopped breaking down
+    
+            # 3. Effort vs Result (Absorption): volume building while price stops falling
+            recent_5_chg = (
+                ((float(recent_5["close"].iloc[-1]) / float(recent_5["close"].iloc[0])) - 1.0) * 100.0
+                if len(recent_5) >= 2 and float(recent_5["close"].iloc[0]) > 0
+                else 0.0
+            )
+            reclaiming_poc = (ltp >= poc_price * 0.985) and (recent_5_chg >= -0.5)
+
+            # Bottom Accumulation = fallen from highs + heavy volume shelf built in lower half + floor holding + reclaiming POC
+            is_bottom_accum = (
+                len(window_daily) >= 8
+                and drawdown_pct >= 6.0              # stock fell before basing
+                and poc_pos_in_range <= 0.45         # volume shelf built in the lower 45% of the range
+                and vol_concentration_pct >= 30.0    # dense volume stacked around the bottom POC
+                and floor_holding                    # stopped making lower lows
+                and reclaiming_poc                   # starting to hold/curl above the bottom POC
+            )
+
             direction = 0
             signal = ""
             if z >= z_thresh and ltp > vah and close_pos >= 0.65:
                 signal, direction = "STRONG BUY (VAH Breakout)", 1
             elif z >= z_thresh and val <= ltp <= vah and close_pos >= 0.60:
                 signal, direction = "BUY (Value Area Bounce)", 1
+            elif is_bottom_accum and close_pos >= 0.55:
+                signal = "🟢 BUY / ACCUMULATE (Bottom Base Absorption)"
+                reason = (
+                    f"Fell {drawdown_pct:.1f}% from ₹{win_high:.1f} high; {vol_concentration_pct:.0f}% volume "
+                    f"absorbed in lower-half POC (₹{poc_price:.1f}). Floor holding & curling up."
+                )
             elif is_base_accum and ltp > vah:
                 signal, direction = "STRONG BUY (Base Breakout)", 1
             elif is_base_accum:
